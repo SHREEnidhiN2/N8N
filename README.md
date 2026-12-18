@@ -4,7 +4,7 @@ Five n8n workflows for a digital-marketing-agency setup (Sales, Ops, Client Succ
 LLM steps with human approval, idempotency, scheduled reporting and error handling.
 All data is fake or public demo data. No client or employer data is used.
 
-> 🎥 **Demo videos:** _coming soon (add Loom links in the table below as each is recorded)_
+> 🎥 **Demo videos:** _coming soon
 
 | # | Workflow | Skills shown | Logic tested | Run in n8n + video |
 |---|---|---|---|---|
