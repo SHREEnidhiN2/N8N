@@ -1,0 +1,479 @@
+{
+  "name": "Review Reply Drafter (AI draft + human approval)",
+  "nodes": [
+    {
+      "id": "b3e9aae9-5b19-42fc-89b1-8261d77c974b",
+      "name": "New Review Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        0,
+        200
+      ],
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "new-review",
+        "responseMode": "onReceived",
+        "options": {}
+      }
+    },
+    {
+      "id": "385341f2-fbb6-4b43-bd5c-18b0fe4a5140",
+      "name": "Validate Review",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        240,
+        200
+      ],
+      "parameters": {
+        "jsCode": "const b = $input.first().json.body ?? $input.first().json;\nconst errors = [];\nconst rating = Number(b.rating);\nif (!b.review_id) errors.push('missing review_id');\nif (!b.client_name) errors.push('missing client_name');\nif (!(rating >= 1 && rating <= 5)) errors.push('rating must be 1-5');\nif (!String(b.text || '').trim()) errors.push('empty review text');\nreturn [{ json: {\n  ok: errors.length === 0, errors,\n  reviewId: String(b.review_id || ''), clientName: b.client_name, reviewer: b.reviewer || 'there',\n  rating, text: String(b.text || '').slice(0, 2000), businessType: b.business_type || 'local service business',\n  guardNamespace: 'review-reply', guardKey: String(b.review_id || ''), guardTtlHours: 24 * 30\n}}];"
+      }
+    },
+    {
+      "id": "6ee9a213-2811-4a1a-8315-b33be371eb96",
+      "name": "Valid?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        480,
+        200
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "f9fc8e83-990f-4ebb-8d5b-8c56725d5925",
+              "leftValue": "={{ $json.ok }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "a97338d1-a3b7-4814-8d2c-c46261669e5e",
+      "name": "Alert: Bad Review Payload",
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 2.3,
+      "position": [
+        720,
+        360
+      ],
+      "parameters": {
+        "resource": "message",
+        "operation": "post",
+        "select": "channel",
+        "channelId": {
+          "__rl": true,
+          "value": "C0AUTOALERTS",
+          "mode": "id"
+        },
+        "text": "={{ '⚠️ Review payload rejected: ' + $json.errors.join(', ') }}",
+        "otherOptions": {}
+      },
+      "credentials": {
+        "slackApi": {
+          "id": "REPLACE_ME",
+          "name": "Slack account"
+        }
+      }
+    },
+    {
+      "id": "1e829556-e0c9-4478-8e05-49371ee0da30",
+      "name": "Duplicate Guard",
+      "type": "n8n-nodes-base.executeWorkflow",
+      "typeVersion": 1.2,
+      "position": [
+        720,
+        120
+      ],
+      "parameters": {
+        "source": "database",
+        "workflowId": {
+          "__rl": true,
+          "value": "REPLACE_WITH_GUARD_WORKFLOW_ID",
+          "mode": "id"
+        },
+        "options": {
+          "waitForSubWorkflow": true
+        }
+      }
+    },
+    {
+      "id": "27653660-45d3-467e-bf9a-786efd88fdf4",
+      "name": "New Review?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        960,
+        120
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "696e1b34-e8a1-4dbb-b25f-c5bf0289ba0a",
+              "leftValue": "={{ $json.allowed }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "c4679ae8-8418-4bd3-b5c2-7a950032e1b2",
+      "name": "Skip Duplicate",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [
+        1200,
+        20
+      ],
+      "parameters": {}
+    },
+    {
+      "id": "d139dd79-a3a0-40f4-bed3-882cf06f6bc1",
+      "name": "Triage & Build Request",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1200,
+        220
+      ],
+      "parameters": {
+        "jsCode": "// Deterministic triage first (code is better than an LLM for rules), then build the LLM request.\nconst r = $input.first().json;\nconst t = r.text.toLowerCase();\nconst ESCALATE = ['lawyer', 'attorney', 'sue', 'lawsuit', 'scam', 'fraud', 'injur', 'hospital', 'police', 'discriminat', 'health department', 'unsafe'];\nconst hits = ESCALATE.filter(w => t.includes(w));\nconst tone = r.rating >= 4 ? 'positive' : r.rating === 3 ? 'mixed' : 'negative';\nconst risk = hits.length ? 'escalate' : (r.rating <= 2 ? 'elevated' : 'normal');\nconst first = String(r.reviewer).split(' ')[0];\n\nconst system = `You write public replies to Google reviews on behalf of a local business.\nRules: warm and professional, 40-80 words, address the reviewer by first name, no emojis.\nNEVER offer refunds, discounts, compensation or guarantees. NEVER include phone numbers, emails or links.\nFor negative reviews: apologize sincerely and invite them to contact the business directly (do not give details).\nIf risk is \"escalate\": write only a brief, neutral acknowledgement and do not admit fault or discuss specifics.\nOnly reference facts that appear in the review.`;\n\nconst llmRequest = {\n  system_instruction: { parts: [{ text: system }] },\n  contents: [{ role: 'user', parts: [{ text: `Business: ${r.clientName} (${r.businessType})\\nReviewer first name: ${first}\\nRating: ${r.rating}/5\\nTone: ${tone}\\nRisk: ${risk}\\nReview:\\n<review>${r.text}</review>` }] }],\n  generationConfig: { temperature: 0.4, responseMimeType: 'application/json',\n    responseSchema: { type: 'OBJECT', properties: { reply: { type: 'STRING' } }, required: ['reply'] } }\n};\nreturn [{ json: { ...r, tone, risk, escalationHits: hits, llmRequest } }];"
+      }
+    },
+    {
+      "id": "503a96e5-bbe1-4535-8001-54764a564600",
+      "name": "Call Gemini",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1440,
+        220
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.llmRequest) }}",
+        "options": {
+          "timeout": 60000
+        }
+      },
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "REPLACE_ME",
+          "name": "Gemini (x-goog-api-key)"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 3000
+    },
+    {
+      "id": "a3659139-e5de-4504-b943-4bfa6b65e509",
+      "name": "Validate Draft",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1680,
+        220
+      ],
+      "parameters": {
+        "jsCode": "const resp = $input.first().json;\nconst src = $('Triage & Build Request').first().json;\nconst issues = [];\nlet reply = '';\ntry { reply = String(JSON.parse(resp.candidates?.[0]?.content?.parts?.[0]?.text).reply || '').trim(); }\ncatch (e) { issues.push('LLM output was not valid JSON'); }\nif (!reply) issues.push('Empty reply');\nif (reply.length > 700) issues.push('Reply too long');\nif (/(refund|compensat|discount|free of charge|guarantee|reimburse|we promise|\\$\\d)/i.test(reply)) issues.push('Contains promise / compensation language');\nif (/(https?:\\/\\/|www\\.|[\\w.]+@[\\w.]+\\.\\w+|\\d{3}[-.\\s]\\d{3}[-.\\s]\\d{4})/.test(reply)) issues.push('Contains link or contact info');\nif (src.risk === 'escalate') issues.push(`Escalation keywords: ${src.escalationHits.join(', ')}. Get a senior approver`);\n\nconst badge = src.risk === 'escalate' ? '🚨 ESCALATE' : src.risk === 'elevated' ? '⚠️ Elevated' : '✅ Normal';\nconst slackText =\n`📝 *Review reply needs approval*: ${src.clientName}\n${'⭐'.repeat(src.rating)} (${src.rating}/5) from ${src.reviewer} · Risk: ${badge}\n> ${src.text.slice(0, 600).replace(/\\n/g, ' ')}\n\n*Draft reply:*\n${reply || '(none)'}\n${issues.length ? '\\n*Checks flagged:*\\n• ' + issues.join('\\n• ') : '\\n_All automated checks passed._'}`;\nreturn [{ json: { ...src, reply, issues, slackText } }];"
+      }
+    },
+    {
+      "id": "8ab7d578-de50-4cf4-a9cc-d11c74ed40a6",
+      "name": "Human Approval (Slack)",
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 2.3,
+      "position": [
+        1920,
+        220
+      ],
+      "parameters": {
+        "resource": "message",
+        "operation": "sendAndWait",
+        "select": "channel",
+        "channelId": {
+          "__rl": true,
+          "value": "C0REVIEWS",
+          "mode": "id"
+        },
+        "message": "={{ $json.slackText }}",
+        "approvalOptions": {
+          "values": {
+            "approvalType": "double",
+            "approveLabel": "✅ Approve",
+            "disapproveLabel": "❌ Reject"
+          }
+        },
+        "options": {}
+      },
+      "credentials": {
+        "slackApi": {
+          "id": "REPLACE_ME",
+          "name": "Slack account"
+        }
+      }
+    },
+    {
+      "id": "2d66f215-bc26-4793-88cc-ecdc06f5314e",
+      "name": "Approved?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        2160,
+        220
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "bfed88cc-08ea-4ed4-b52c-b1eb103df830",
+              "leftValue": "={{ $json.data.approved }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "22823009-1c2b-4e70-b462-1f2aab50b45f",
+      "name": "Post Approved Reply",
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 2.3,
+      "position": [
+        2400,
+        120
+      ],
+      "parameters": {
+        "resource": "message",
+        "operation": "post",
+        "select": "channel",
+        "channelId": {
+          "__rl": true,
+          "value": "C0APPROVED",
+          "mode": "id"
+        },
+        "text": "={{ '✅ *Approved reply for ' + $('Validate Draft').item.json.clientName + '* (review ' + $('Validate Draft').item.json.reviewId + ')\\n' + $('Validate Draft').item.json.reply }}",
+        "otherOptions": {}
+      },
+      "credentials": {
+        "slackApi": {
+          "id": "REPLACE_ME",
+          "name": "Slack account"
+        }
+      }
+    },
+    {
+      "id": "c0704bdb-885f-476b-a84e-5c1bf35995d8",
+      "name": "Log Rejection",
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 2.3,
+      "position": [
+        2400,
+        320
+      ],
+      "parameters": {
+        "resource": "message",
+        "operation": "post",
+        "select": "channel",
+        "channelId": {
+          "__rl": true,
+          "value": "C0APPROVED",
+          "mode": "id"
+        },
+        "text": "={{ '🛑 Draft rejected for review ' + $('Validate Draft').item.json.reviewId + '. Needs manual reply.' }}",
+        "otherOptions": {}
+      },
+      "credentials": {
+        "slackApi": {
+          "id": "REPLACE_ME",
+          "name": "Slack account"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "New Review Webhook": {
+      "main": [
+        [
+          {
+            "node": "Validate Review",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validate Review": {
+      "main": [
+        [
+          {
+            "node": "Valid?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Valid?": {
+      "main": [
+        [
+          {
+            "node": "Duplicate Guard",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Alert: Bad Review Payload",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Duplicate Guard": {
+      "main": [
+        [
+          {
+            "node": "New Review?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "New Review?": {
+      "main": [
+        [
+          {
+            "node": "Triage & Build Request",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Skip Duplicate",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Triage & Build Request": {
+      "main": [
+        [
+          {
+            "node": "Call Gemini",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Call Gemini": {
+      "main": [
+        [
+          {
+            "node": "Validate Draft",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validate Draft": {
+      "main": [
+        [
+          {
+            "node": "Human Approval (Slack)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Human Approval (Slack)": {
+      "main": [
+        [
+          {
+            "node": "Approved?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Approved?": {
+      "main": [
+        [
+          {
+            "node": "Post Approved Reply",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Log Rejection",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "active": false,
+  "pinData": {}
+}

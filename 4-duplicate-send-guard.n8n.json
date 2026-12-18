@@ -1,0 +1,49 @@
+{
+  "name": "Duplicate-Send Guard (sub-workflow)",
+  "nodes": [
+    {
+      "id": "b8e09bd1-f7d0-4488-997d-5fcfd5f51bd8",
+      "name": "When called by another workflow",
+      "type": "n8n-nodes-base.executeWorkflowTrigger",
+      "typeVersion": 1.1,
+      "position": [
+        0,
+        0
+      ],
+      "parameters": {
+        "inputSource": "passthrough"
+      }
+    },
+    {
+      "id": "6dc23a17-0ae8-4280-8403-ea25d394f2c9",
+      "name": "Check & Claim Key",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        260,
+        0
+      ],
+      "parameters": {
+        "jsCode": "// Reusable idempotency guard. Callers pass: guardNamespace, guardKey, guardTtlHours (default 24; 0 = bypass for tests).\n// First caller \"claims\" the key and gets allowed=true. Repeats within the TTL get allowed=false.\n// Static data persists in production runs only. For multi-worker / high volume, swap for Redis or a DB table.\nconst sd = $getWorkflowStaticData('global');\nsd.claims = sd.claims || {};\nconst now = Date.now();\nfor (const k of Object.keys(sd.claims)) if (sd.claims[k].exp < now) delete sd.claims[k];\n\nreturn $input.all().map(item => {\n  const { guardNamespace: ns, guardKey: key } = item.json;\n  const ttl = item.json.guardTtlHours ?? 24;\n  if (!ns || !key) throw new Error('Duplicate Guard needs guardNamespace and guardKey');   // fail loudly -> error workflow\n  if (ttl === 0) return { json: { ...item.json, allowed: true, guardReason: 'bypass (ttl=0)' } };\n  const id = `${ns}:${key}`;\n  if (sd.claims[id]) return { json: { ...item.json, allowed: false, guardReason: `already claimed at ${new Date(sd.claims[id].at).toISOString()}` } };\n  sd.claims[id] = { at: now, exp: now + ttl * 3600000 };\n  return { json: { ...item.json, allowed: true, guardReason: 'first claim' } };\n});"
+      }
+    }
+  ],
+  "connections": {
+    "When called by another workflow": {
+      "main": [
+        [
+          {
+            "node": "Check & Claim Key",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "active": false,
+  "pinData": {}
+}

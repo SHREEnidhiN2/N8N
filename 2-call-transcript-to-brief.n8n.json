@@ -1,0 +1,485 @@
+{
+  "name": "Sales Call Transcript → Fulfillment Brief (LLM + human gate)",
+  "nodes": [
+    {
+      "id": "edadc531-1337-46b6-a2f0-502b8b8722c8",
+      "name": "Call Transcript Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        0,
+        200
+      ],
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "call-transcript",
+        "responseMode": "onReceived",
+        "options": {}
+      }
+    },
+    {
+      "id": "00e0349e-3c04-45ea-a63a-d56b51538207",
+      "name": "Validate Input",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        240,
+        200
+      ],
+      "parameters": {
+        "jsCode": "const b = $input.first().json.body ?? $input.first().json;\nconst callId = String(b.call_id || '').trim();\nconst transcript = String(b.transcript || '').trim();\nconst errors = [];\nif (!callId) errors.push('missing call_id');\nif (!b.client_name) errors.push('missing client_name');\nif (transcript.length < 300) errors.push('transcript too short (<300 chars)');\n\nconst sd = $getWorkflowStaticData('global');\nsd.calls = sd.calls || {};\nconst duplicate = !!sd.calls[callId];\nif (!duplicate && !errors.length) sd.calls[callId] = Date.now();\nif (duplicate) errors.push(`call_id ${callId} already processed`);\n\nconst MAX = 60000;   // cost guard\nreturn [{ json: {\n  ok: errors.length === 0, errors, callId,\n  clientName: b.client_name, rep: b.rep || 'unknown', callDate: b.call_date || '',\n  truncated: transcript.length > MAX,\n  transcript: transcript.slice(0, MAX)\n}}];"
+      }
+    },
+    {
+      "id": "89e732f4-3a00-4c16-91e1-e42989417e2a",
+      "name": "Input OK?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        480,
+        200
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "c6b7806c-e20c-45c0-9695-9e3550f813ff",
+              "leftValue": "={{ $json.ok }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "5737a14f-03d9-4f08-a316-b7a5babe4c44",
+      "name": "Alert: Bad Input",
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 2.3,
+      "position": [
+        720,
+        360
+      ],
+      "parameters": {
+        "resource": "message",
+        "operation": "post",
+        "select": "channel",
+        "channelId": {
+          "__rl": true,
+          "value": "C0AUTOALERTS",
+          "mode": "id"
+        },
+        "text": "={{ '⚠️ Transcript rejected (' + ($json.callId || 'no id') + '): ' + $json.errors.join(', ') }}",
+        "otherOptions": {}
+      },
+      "credentials": {
+        "slackApi": {
+          "id": "REPLACE_ME",
+          "name": "Slack account"
+        }
+      }
+    },
+    {
+      "id": "8d8c9280-3a90-4527-be0f-92660d3f9d7c",
+      "name": "Build LLM Request",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        720,
+        120
+      ],
+      "parameters": {
+        "jsCode": "const d = $input.first().json;\nconst SERVICES = ['QuickRank Local SEO', 'Paid Media', 'Website Development', 'Other'];\n\nconst tool = {\n  name: 'record_brief',\n  description: 'Record the structured fulfillment brief extracted from a sales call.',\n  input_schema: {\n    type: 'object',\n    required: ['business_type', 'services_sold', 'goals', 'promised_deliverables', 'action_items', 'missing_info', 'confidence'],\n    properties: {\n      business_type: { type: 'string' },\n      services_sold: { type: 'array', items: { type: 'string', enum: SERVICES } },\n      goals: { type: 'array', items: { type: 'string' } },\n      monthly_budget_usd: { type: ['number', 'null'] },\n      timeline: { type: ['string', 'null'] },\n      promised_deliverables: { type: 'array', items: {\n        type: 'object', required: ['item', 'evidence_quote'],\n        properties: { item: { type: 'string' }, evidence_quote: { type: 'string', description: 'Exact words copied from the transcript' } } } },\n      risks_or_objections: { type: 'array', items: { type: 'string' } },\n      action_items: { type: 'array', items: {\n        type: 'object', required: ['owner', 'task'],\n        properties: { owner: { type: 'string' }, task: { type: 'string' }, due: { type: ['string', 'null'] } } } },\n      missing_info: { type: 'array', items: { type: 'string' }, description: 'Things fulfillment needs that were not discussed' },\n      confidence: { type: 'string', enum: ['low', 'medium', 'high'] }\n    }\n  }\n};\n\nconst system = `You extract fulfillment briefs from sales call transcripts for a digital marketing agency.\nRules: only record what is explicitly stated. Use null or an empty list when something was not said. Never invent budgets, deliverables or dates.\nEach promised deliverable needs an evidence_quote copied word-for-word from the transcript. If unsure, lower your confidence.`;\n\nconst llmRequest = {\n  model: 'claude-sonnet-5-5',\n  max_tokens: 2000,\n  temperature: 0,\n  system,\n  tools: [tool],\n  tool_choice: { type: 'tool', name: 'record_brief' },\n  messages: [{ role: 'user', content: `Client: ${d.clientName}\\nSales rep: ${d.rep}\\nCall date: ${d.callDate}\\n\\n<transcript>\\n${d.transcript}\\n</transcript>` }]\n};\nreturn [{ json: { ...d, llmRequest } }];"
+      }
+    },
+    {
+      "id": "12999d57-b8e0-4fbb-8975-46e771a86f07",
+      "name": "Call Anthropic API",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        960,
+        120
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.anthropic.com/v1/messages",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "anthropic-version",
+              "value": "2023-06-01"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.llmRequest) }}",
+        "options": {
+          "timeout": 90000
+        }
+      },
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "REPLACE_ME",
+          "name": "Anthropic (x-api-key)"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 3000
+    },
+    {
+      "id": "8f02ed29-689a-4a24-a7c9-76df172aeed8",
+      "name": "Validate Output & Build Brief",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1200,
+        120
+      ],
+      "parameters": {
+        "jsCode": "// Validate the LLM output against the real transcript before anyone trusts it.\nconst resp = $input.first().json;\nconst src = $('Build LLM Request').first().json;\nconst block = (resp.content || []).find(c => c.type === 'tool_use');\nconst issues = [];\nif (!block) issues.push('LLM returned no structured output');\nconst brief = block ? block.input : {};\n\nconst norm = s => String(s || '').toLowerCase().replace(/[“”]/g, '\"').replace(/[‘’]/g, \"'\").replace(/\\s+/g, ' ').trim();\nconst t = norm(src.transcript);\n\n(brief.promised_deliverables || []).forEach(d => {\n  d.verified = !!d.evidence_quote && t.includes(norm(d.evidence_quote));\n  if (!d.verified) issues.push(`Unverified deliverable: \"${d.item}\"`);\n});\nif (!brief.services_sold || !brief.services_sold.length) issues.push('No services identified');\nif (src.truncated) issues.push('Transcript was truncated (too long)');\nif (brief.confidence === 'low') issues.push('Model reported low confidence');\n\nconst needsReview = issues.length > 0;\nconst list = (a) => (a && a.length) ? a.map(x => `- ${x}`).join('\\n') : '- none';\n\nconst md =\n`## Fulfillment Brief: ${src.clientName}\n**Call:** ${src.callId} · ${src.callDate} · Rep: ${src.rep}\n**Business:** ${brief.business_type || 'n/a'}\n**Services sold:** ${(brief.services_sold || []).join(', ') || 'n/a'}\n**Budget:** ${brief.monthly_budget_usd ? '$' + brief.monthly_budget_usd + '/mo' : 'not stated'} · **Timeline:** ${brief.timeline || 'not stated'}\n\n### Goals\n${list(brief.goals)}\n\n### Promised deliverables\n${(brief.promised_deliverables || []).map(d => `- ${d.verified ? '✅' : '⚠️'} ${d.item}`).join('\\n') || '- none'}\n\n### Risks / objections\n${list(brief.risks_or_objections)}\n\n### Action items\n${(brief.action_items || []).map(a => `- **${a.owner}**: ${a.task}${a.due ? ' (due ' + a.due + ')' : ''}`).join('\\n') || '- none'}\n\n### Missing info to collect\n${list(brief.missing_info)}`;\n\nconst u = resp.usage || {};\nreturn [{ json: { ...src, brief, markdown: md, issues, needsReview,\n  tokens: { input: u.input_tokens, output: u.output_tokens } } }];"
+      }
+    },
+    {
+      "id": "a66e329d-4193-41a0-bcff-cb79e0d60642",
+      "name": "Needs Review?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1440,
+        120
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "f325afb1-f99f-4b4d-9433-ce0ebaf075cc",
+              "leftValue": "={{ $json.needsReview }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "6fe01f17-6499-41ec-bf86-8935f6d6cf66",
+      "name": "Human Approval (Slack)",
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 2.3,
+      "position": [
+        1680,
+        20
+      ],
+      "parameters": {
+        "resource": "message",
+        "operation": "sendAndWait",
+        "select": "channel",
+        "channelId": {
+          "__rl": true,
+          "value": "C0FULFILLMENT",
+          "mode": "id"
+        },
+        "message": "={{ '🧾 *Brief needs review:* ' + $json.clientName + '\\nIssues:\\n• ' + $json.issues.join('\\n• ') + '\\n\\n' + $json.markdown.slice(0, 2500) }}",
+        "approvalOptions": {
+          "values": {
+            "approvalType": "double",
+            "approveLabel": "✅ Approve",
+            "disapproveLabel": "❌ Reject"
+          }
+        },
+        "options": {}
+      },
+      "credentials": {
+        "slackApi": {
+          "id": "REPLACE_ME",
+          "name": "Slack account"
+        }
+      }
+    },
+    {
+      "id": "531cdc67-650d-4c69-a73f-441127da68be",
+      "name": "Approved?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1920,
+        20
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "98349870-8db1-47bc-a817-92e75bdfa626",
+              "leftValue": "={{ $json.data.approved }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "35a84ad5-bc75-449f-bbca-55a168f38552",
+      "name": "Create ClickUp Task",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        2160,
+        140
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.clickup.com/api/v2/list/REPLACE_WITH_LIST_ID/task",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ name: 'Fulfillment brief: ' + $('Validate Output & Build Brief').item.json.clientName, markdown_description: $('Validate Output & Build Brief').item.json.markdown, tags: ['auto-brief'] }) }}",
+        "options": {}
+      },
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "REPLACE_ME",
+          "name": "ClickUp (Authorization)"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "id": "f12d50cb-5574-4a94-8e50-2f5730861ab5",
+      "name": "Confirm in Slack",
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 2.3,
+      "position": [
+        2400,
+        140
+      ],
+      "parameters": {
+        "resource": "message",
+        "operation": "post",
+        "select": "channel",
+        "channelId": {
+          "__rl": true,
+          "value": "C0FULFILLMENT",
+          "mode": "id"
+        },
+        "text": "={{ '✅ Brief created in ClickUp: ' + $json.url }}",
+        "otherOptions": {}
+      },
+      "credentials": {
+        "slackApi": {
+          "id": "REPLACE_ME",
+          "name": "Slack account"
+        }
+      }
+    },
+    {
+      "id": "4577f88a-50bb-423f-8040-bd7deddf8f7d",
+      "name": "Notify: Rejected",
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 2.3,
+      "position": [
+        2160,
+        -60
+      ],
+      "parameters": {
+        "resource": "message",
+        "operation": "post",
+        "select": "channel",
+        "channelId": {
+          "__rl": true,
+          "value": "C0FULFILLMENT",
+          "mode": "id"
+        },
+        "text": "={{ '🛑 Brief rejected for ' + $('Validate Output & Build Brief').item.json.clientName + '. No task created.' }}",
+        "otherOptions": {}
+      },
+      "credentials": {
+        "slackApi": {
+          "id": "REPLACE_ME",
+          "name": "Slack account"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Call Transcript Webhook": {
+      "main": [
+        [
+          {
+            "node": "Validate Input",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validate Input": {
+      "main": [
+        [
+          {
+            "node": "Input OK?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Input OK?": {
+      "main": [
+        [
+          {
+            "node": "Build LLM Request",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Alert: Bad Input",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build LLM Request": {
+      "main": [
+        [
+          {
+            "node": "Call Anthropic API",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Call Anthropic API": {
+      "main": [
+        [
+          {
+            "node": "Validate Output & Build Brief",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validate Output & Build Brief": {
+      "main": [
+        [
+          {
+            "node": "Needs Review?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Needs Review?": {
+      "main": [
+        [
+          {
+            "node": "Human Approval (Slack)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Create ClickUp Task",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Human Approval (Slack)": {
+      "main": [
+        [
+          {
+            "node": "Approved?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Approved?": {
+      "main": [
+        [
+          {
+            "node": "Create ClickUp Task",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Notify: Rejected",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Create ClickUp Task": {
+      "main": [
+        [
+          {
+            "node": "Confirm in Slack",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "active": false,
+  "pinData": {}
+}

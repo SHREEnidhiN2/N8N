@@ -1,0 +1,283 @@
+{
+  "name": "Ad Lead Router (dedupe + territory round-robin)",
+  "nodes": [
+    {
+      "id": "610aca6f-19c1-4080-aa29-b6095000254e",
+      "name": "Lead Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        0,
+        200
+      ],
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "ad-lead",
+        "responseMode": "onReceived",
+        "options": {}
+      }
+    },
+    {
+      "id": "8087aa54-2a4b-434e-a17d-54a741a7aaa2",
+      "name": "Normalize & Validate",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        240,
+        200
+      ],
+      "parameters": {
+        "jsCode": "// Normalize Meta / Google / generic lead payloads into one shape and validate.\nconst body = $input.first().json.body ?? $input.first().json;\n\nconst fields = {};\nif (Array.isArray(body.field_data))        body.field_data.forEach(f => fields[f.name] = (f.values || [])[0]);          // Meta lead ads\nif (Array.isArray(body.user_column_data))  body.user_column_data.forEach(f => fields[String(f.column_id || '').toLowerCase()] = f.string_value); // Google lead form\n\nconst get = (...keys) => {\n  for (const k of keys) {\n    const v = body[k] ?? fields[k] ?? fields[k.toLowerCase()];\n    if (v !== undefined && v !== null && String(v).trim() !== '') return String(v).trim();\n  }\n  return '';\n};\n\nconst email = get('email', 'user_email').toLowerCase();\nlet digits = get('phone', 'phone_number', 'mobile').replace(/\\D/g, '');\nif (digits.length === 11 && digits.startsWith('1')) digits = digits.slice(1);\nconst phone = digits.length === 10 ? digits : '';\n\nconst fullName = get('full_name', 'name') || [get('first_name'), get('last_name')].filter(Boolean).join(' ');\nconst gclid = get('gclid'), fbclid = get('fbclid');\nconst source = gclid ? 'Google Ads' : fbclid ? 'Meta Ads' : (get('source') || 'Unknown');\n\nconst errors = [];\nif (!fullName) errors.push('missing name');\nif (!email && !phone) errors.push('no valid email or 10-digit phone');\nif (email && !/^[^\\s@]+@[^\\s@]+\\.[^\\s@]{2,}$/.test(email)) errors.push('invalid email format');\n\nconst receivedAt = new Date().toLocaleString('en-US', { timeZone: 'America/New_York', hour12: true });\n\nreturn [{ json: {\n  valid: errors.length === 0, errors,\n  name: fullName, email, phone,\n  phoneDisplay: phone ? `(${phone.slice(0,3)}) ${phone.slice(3,6)}-${phone.slice(6)}` : 'n/a',\n  state: get('state', 'region').toUpperCase().slice(0, 2),\n  service: get('service', 'service_needed') || 'Not specified',\n  clientId: get('client_id') || 'unassigned',\n  campaign: get('campaign', 'campaign_name') || 'n/a',\n  gclid, fbclid, source, receivedAt,\n  raw: body\n}}];"
+      }
+    },
+    {
+      "id": "a73defa2-5dff-417c-afa5-4d2bb0ed8243",
+      "name": "Valid?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        480,
+        200
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "eb563b34-b251-405f-8343-f31b4969fc6c",
+              "leftValue": "={{ $json.valid }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "4670b5a8-29b2-492b-8df6-0a0c7c6f6a88",
+      "name": "Dedupe (24h)",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        720,
+        120
+      ],
+      "parameters": {
+        "jsCode": "// Suppress repeat leads (same email OR phone) inside a 24h window.\n// NOTE: static data only persists in production (active) runs, not manual test runs.\n// For higher volume, swap this for Redis / a DB / Google Sheet lookup.\nconst sd = $getWorkflowStaticData('global');\nsd.seen = sd.seen || {};\nconst now = Date.now(), WINDOW_MS = 24 * 60 * 60 * 1000;\nfor (const k of Object.keys(sd.seen)) if (now - sd.seen[k] > WINDOW_MS) delete sd.seen[k];\n\nconst lead = $input.first().json;\nconst keys = [lead.email, lead.phone].filter(Boolean);\nconst duplicate = keys.some(k => sd.seen[k]);\nif (!duplicate) keys.forEach(k => sd.seen[k] = now);\n\nreturn [{ json: { ...lead, duplicate } }];"
+      }
+    },
+    {
+      "id": "beeb0658-b76a-47b9-a052-e1cc661b7723",
+      "name": "Duplicate?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        960,
+        120
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "26abbd8e-732b-4a04-8ee0-f8a437eb9301",
+              "leftValue": "={{ $json.duplicate }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "cb5e7e97-e1e4-4a0a-8936-7a70e046f370",
+      "name": "Suppress Duplicate",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [
+        1200,
+        20
+      ],
+      "parameters": {}
+    },
+    {
+      "id": "997643b3-1bfa-4b61-b006-df0ddd699b05",
+      "name": "Route to Rep",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1200,
+        220
+      ],
+      "parameters": {
+        "jsCode": "// Territory-first, round-robin routing. Edit REPS to change coverage.\nconst REPS = [\n  { name: 'Priya',  slack: 'U0000000001', states: ['TX', 'FL', 'GA'] },\n  { name: 'Marcus', slack: 'U0000000002', states: ['CA', 'AZ', 'NV'] },\n  { name: 'Dana',   slack: 'U0000000003', states: ['*'] }          // fallback / everything else\n];\n\nconst lead = $input.first().json;\nlet pool = REPS.filter(r => r.states.includes(lead.state));\nlet poolKey = lead.state;\nif (!pool.length) { pool = REPS.filter(r => r.states.includes('*')); poolKey = '*'; }\n\nconst sd = $getWorkflowStaticData('global');\nsd.rr = sd.rr || {};\nconst idx = (sd.rr[poolKey] || 0) % pool.length;\nsd.rr[poolKey] = idx + 1;\nconst rep = pool[idx];\n\nconst slackText =\n`🔔 *New ${lead.source} lead* → <@${rep.slack}>\n*${lead.name}* · ${lead.phoneDisplay} · ${lead.email || 'no email'}\nService: ${lead.service} · State: ${lead.state || 'n/a'}\nClient: ${lead.clientId} · Campaign: ${lead.campaign}\nReceived: ${lead.receivedAt} ET`;\n\nreturn [{ json: { ...lead, assignedTo: rep.name, slackText } }];"
+      }
+    },
+    {
+      "id": "5286d8a6-6f3e-4daa-b15d-22beb9d36823",
+      "name": "Notify Sales Channel",
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 2.3,
+      "position": [
+        1440,
+        220
+      ],
+      "parameters": {
+        "resource": "message",
+        "operation": "post",
+        "select": "channel",
+        "channelId": {
+          "__rl": true,
+          "value": "C0SALESLEADS",
+          "mode": "id"
+        },
+        "text": "={{ $json.slackText }}",
+        "otherOptions": {}
+      },
+      "credentials": {
+        "slackApi": {
+          "id": "REPLACE_ME",
+          "name": "Slack account"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "id": "959d1965-66e6-4eff-9c17-0654813db565",
+      "name": "Alert: Invalid Lead",
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 2.3,
+      "position": [
+        720,
+        340
+      ],
+      "parameters": {
+        "resource": "message",
+        "operation": "post",
+        "select": "channel",
+        "channelId": {
+          "__rl": true,
+          "value": "C0AUTOALERTS",
+          "mode": "id"
+        },
+        "text": "={{ '⚠️ Invalid lead rejected: ' + $json.errors.join(', ') + '\\nPayload: ```' + JSON.stringify($json.raw).slice(0, 1500) + '```' }}",
+        "otherOptions": {}
+      },
+      "credentials": {
+        "slackApi": {
+          "id": "REPLACE_ME",
+          "name": "Slack account"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Lead Webhook": {
+      "main": [
+        [
+          {
+            "node": "Normalize & Validate",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Normalize & Validate": {
+      "main": [
+        [
+          {
+            "node": "Valid?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Valid?": {
+      "main": [
+        [
+          {
+            "node": "Dedupe (24h)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Alert: Invalid Lead",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Dedupe (24h)": {
+      "main": [
+        [
+          {
+            "node": "Duplicate?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Duplicate?": {
+      "main": [
+        [
+          {
+            "node": "Suppress Duplicate",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Route to Rep",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Route to Rep": {
+      "main": [
+        [
+          {
+            "node": "Notify Sales Channel",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "active": false,
+  "pinData": {}
+}

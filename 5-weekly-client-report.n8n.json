@@ -1,0 +1,340 @@
+{
+  "name": "Weekly Client Report (Mon 9am ET, paginated)",
+  "nodes": [
+    {
+      "id": "cfbb001a-b171-4b23-9f7e-27bce79ac0de",
+      "name": "Every Monday 9am ET",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        100
+      ],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "weeks",
+              "triggerAtDay": [
+                1
+              ],
+              "triggerAtHour": 9,
+              "triggerAtMinute": 0
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "2f10afab-a532-4a58-bf25-8014842c502f",
+      "name": "Manual Test Run",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        0,
+        300
+      ],
+      "parameters": {}
+    },
+    {
+      "id": "c43cb816-ab12-496b-a4c5-f6706abd5ea6",
+      "name": "Compute Week Key",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        240,
+        200
+      ],
+      "parameters": {
+        "jsCode": "// ISO week key in US Eastern. Used so the report can only send once per week.\nconst now = new Date(new Date().toLocaleString('en-US', { timeZone: 'America/New_York' }));\nconst d = new Date(Date.UTC(now.getFullYear(), now.getMonth(), now.getDate()));\nconst day = d.getUTCDay() || 7;\nd.setUTCDate(d.getUTCDate() + 4 - day);\nconst week = Math.ceil((((d - new Date(Date.UTC(d.getUTCFullYear(), 0, 1))) / 86400000) + 1) / 7);\nconst weekKey = `${d.getUTCFullYear()}-W${String(week).padStart(2, '0')}`;\nreturn [{ json: {\n  weekKey, guardNamespace: 'weekly-report', guardKey: weekKey,\n  guardTtlHours: $execution.mode === 'test' ? 0 : 24 * 8      // manual test runs bypass the guard\n}}];"
+      }
+    },
+    {
+      "id": "2e341d44-ba89-4235-ab04-251a8a519f9f",
+      "name": "Duplicate Guard",
+      "type": "n8n-nodes-base.executeWorkflow",
+      "typeVersion": 1.2,
+      "position": [
+        480,
+        200
+      ],
+      "parameters": {
+        "source": "database",
+        "workflowId": {
+          "__rl": true,
+          "value": "REPLACE_WITH_GUARD_WORKFLOW_ID",
+          "mode": "id"
+        },
+        "options": {
+          "waitForSubWorkflow": true
+        }
+      }
+    },
+    {
+      "id": "03e2ecf4-1a9c-4e04-b7b7-f5e767527c02",
+      "name": "First Send This Week?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        720,
+        200
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "80e03028-1e5b-444e-bc8c-6639a52092bf",
+              "leftValue": "={{ $json.allowed }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "50e1613d-a972-46b2-b8ca-6938351ad971",
+      "name": "Skip (already sent)",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [
+        960,
+        340
+      ],
+      "parameters": {}
+    },
+    {
+      "id": "35565cfe-fdf1-4f75-baa0-4649c940d09b",
+      "name": "Fetch Leads (paginated)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        960,
+        120
+      ],
+      "parameters": {
+        "method": "GET",
+        "url": "https://dummyjson.com/users",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "limit",
+              "value": "30"
+            },
+            {
+              "name": "skip",
+              "value": "0"
+            }
+          ]
+        },
+        "options": {
+          "pagination": {
+            "pagination": {
+              "paginationMode": "updateAParameterInEachRequest",
+              "parameters": {
+                "parameters": [
+                  {
+                    "type": "qs",
+                    "name": "skip",
+                    "value": "={{ $pageCount * 30 }}"
+                  }
+                ]
+              },
+              "paginationCompleteWhen": "other",
+              "completeExpression": "={{ ($response.body.skip + $response.body.limit) >= $response.body.total }}",
+              "limitPagesFetched": true,
+              "maxRequests": 20
+            }
+          },
+          "batching": {
+            "batch": {
+              "batchSize": 1,
+              "batchInterval": 1000
+            }
+          },
+          "timeout": 30000
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 4,
+      "waitBetweenTries": 5000
+    },
+    {
+      "id": "08242225-90a6-4f95-8db1-d98187510c12",
+      "name": "Aggregate & Format",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1200,
+        120
+      ],
+      "parameters": {
+        "jsCode": "// DEMO DATA: dummyjson \"users\" stand in for leads from a CRM / ads API. Swap the HTTP node for GoHighLevel, Google Ads, etc.\nconst wk = $('Compute Week Key').first().json.weekKey;\nconst rows = $input.all().flatMap(i => i.json.users || []);\nconst tally = fn => {\n  const m = {};\n  rows.forEach(u => { const k = fn(u) || 'Unknown'; m[k] = (m[k] || 0) + 1; });\n  return Object.entries(m).sort((a, b) => b[1] - a[1]).slice(0, 5);\n};\nconst bySource = tally(u => u.company?.department);\nconst byState = tally(u => u.address?.stateCode);\nconst fmt = d => d.toLocaleDateString('en-US', { timeZone: 'America/New_York', month: 'short', day: 'numeric' });\nconst end = new Date(), start = new Date(end.getTime() - 7 * 86400000);\nconst period = `${fmt(start)} – ${fmt(end)}`;\nconst lines = a => a.map(([k, v]) => `• ${k}: ${v}`).join('\\n');\n\nconst slackText = `📊 *Weekly Lead Report* (${period}, ${wk})\\n*Total leads:* ${rows.length}\\n\\n*By source:*\\n${lines(bySource)}\\n\\n*Top states:*\\n${lines(byState)}`;\nconst li = a => a.map(([k, v]) => `<li>${k}: <b>${v}</b></li>`).join('');\nconst html = `<h2>Weekly Lead Report</h2><p>${period} (${wk})</p><p><b>Total leads:</b> ${rows.length}</p><h3>By source</h3><ul>${li(bySource)}</ul><h3>Top states</h3><ul>${li(byState)}</ul>`;\nreturn [{ json: { weekKey: wk, total: rows.length, slackText, html, subject: `Weekly Lead Report ${wk}` } }];"
+      }
+    },
+    {
+      "id": "7e1a54d5-9969-4031-81d4-f2409bba755a",
+      "name": "Post to Slack",
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 2.3,
+      "position": [
+        1440,
+        40
+      ],
+      "parameters": {
+        "resource": "message",
+        "operation": "post",
+        "select": "channel",
+        "channelId": {
+          "__rl": true,
+          "value": "C0REPORTS",
+          "mode": "id"
+        },
+        "text": "={{ $json.slackText }}",
+        "otherOptions": {}
+      },
+      "credentials": {
+        "slackApi": {
+          "id": "REPLACE_ME",
+          "name": "Slack account"
+        }
+      }
+    },
+    {
+      "id": "000b64cc-5363-46e2-bc0e-f1bfa01a369e",
+      "name": "Email Report",
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.1,
+      "position": [
+        1440,
+        220
+      ],
+      "parameters": {
+        "resource": "message",
+        "operation": "send",
+        "sendTo": "REPLACE_WITH_CLIENT_EMAIL",
+        "subject": "={{ $json.subject }}",
+        "emailType": "html",
+        "message": "={{ $json.html }}",
+        "options": {
+          "appendAttribution": false
+        }
+      },
+      "credentials": {
+        "gmailOAuth2": {
+          "id": "REPLACE_ME",
+          "name": "Gmail account"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Every Monday 9am ET": {
+      "main": [
+        [
+          {
+            "node": "Compute Week Key",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Manual Test Run": {
+      "main": [
+        [
+          {
+            "node": "Compute Week Key",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Compute Week Key": {
+      "main": [
+        [
+          {
+            "node": "Duplicate Guard",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Duplicate Guard": {
+      "main": [
+        [
+          {
+            "node": "First Send This Week?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "First Send This Week?": {
+      "main": [
+        [
+          {
+            "node": "Fetch Leads (paginated)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Skip (already sent)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Fetch Leads (paginated)": {
+      "main": [
+        [
+          {
+            "node": "Aggregate & Format",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Aggregate & Format": {
+      "main": [
+        [
+          {
+            "node": "Post to Slack",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Email Report",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "America/New_York"
+  },
+  "active": false,
+  "pinData": {}
+}
