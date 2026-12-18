@@ -157,6 +157,3 @@ curl -X POST https://YOUR-N8N/webhook-test/call-transcript -H 'Content-Type: app
  "transcript":"Dana: Thanks for joining. Tell me about the business. Owner: We are a family HVAC company in Austin, about 12 techs. We get most work from referrals but winter is slow. Dana: What do you want to fix? Owner: More calls from Google, and our Google Business Profile is a mess. Dana: Great. We will set up and optimize your Google Business Profile and run about $2,000 a month in Google Ads targeting Austin. Owner: That works. Can we launch before January 15? Dana: Yes, we will aim for that. I will send the agreement today. Owner: One concern, we tried ads before and got junk leads."
 }'
 ```
-
-## For the application form
-Use a short Loom (2-3 min per workflow): show the problem, the canvas, one successful run, one failure case (invalid lead or hallucinated quote), and the pause/rollback steps. Link this README as the doc.
